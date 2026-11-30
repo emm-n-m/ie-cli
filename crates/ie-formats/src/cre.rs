@@ -1,7 +1,11 @@
-use crate::common::signature_mismatch;
+use crate::common::{
+    BinaryError, decode_bits, parse_ascii_string, parse_char_array, parse_i8, parse_i16, parse_i32,
+    parse_resref_option, parse_strref, parse_table, parse_u8, parse_u16, parse_u32,
+    signature_mismatch, slice_range,
+};
 use crate::effects::{decode_effect_opcode, decode_effect_target_type, decode_effect_timing};
 use crate::{RawDecoded, RawDecodedFlags};
-use ie_core::{GameVariant, ResRef, ResolvedStrRef, ResourceType, StrRef, StrRefResolver};
+use ie_core::{GameVariant, ResRef, ResolvedStrRef, ResourceType, StrRefResolver};
 use serde::Serialize;
 use thiserror::Error;
 
@@ -61,10 +65,26 @@ pub struct CreatureHeaderJson {
     pub proficiency_bytes: Vec<u8>,
     pub turn_undead_level: u8,
     pub tracking_skill: u8,
-    pub tracking_target: String,
-    pub shield_flags: RawDecodedFlags,
-    pub field_of_vision: u8,
-    pub attribute_flags: RawDecodedFlags,
+    // `0x84..0xA4` has two readings depending on the game (IESDP CRE V1.0):
+    // BG1/BG2/BGEE/IWD store a 32-byte tracking target there, while PSTEE packs
+    // the fields below into the same bytes. Each reading is `null` on the
+    // variant it does not apply to, so a value is never shown for bytes that
+    // mean something else. See docs/decisions/2026-11-30-cre-tracking-target-pst-split.md.
+    pub tracking_target: Option<String>,
+    pub current_thief_xp: Option<u32>,
+    pub current_mage_xp: Option<u32>,
+    pub good_increment: Option<u8>,
+    pub law_increment: Option<u8>,
+    pub lady_increment: Option<u8>,
+    pub faction: Option<u8>,
+    pub team: Option<u8>,
+    pub species: Option<u8>,
+    pub dialogue_activation_range: Option<u8>,
+    pub selection_circle_size: Option<u8>,
+    pub shield_flags: Option<RawDecodedFlags>,
+    pub field_of_vision: Option<u8>,
+    pub attribute_flags: Option<RawDecodedFlags>,
+    pub unused_0x9a: Option<Vec<u8>>,
     pub soundset: Vec<ResolvedStrRef>,
     pub class_levels: CreatureClassLevelsJson,
     pub base_attributes: CreatureBaseAttributesJson,
@@ -272,6 +292,15 @@ pub enum CreatureParseError {
     UnexpectedEof(String),
     #[error("invalid CRE field: {0}")]
     InvalidField(String),
+}
+
+impl From<BinaryError> for CreatureParseError {
+    fn from(err: BinaryError) -> Self {
+        match err {
+            BinaryError::UnexpectedEof(message) => Self::UnexpectedEof(message),
+            BinaryError::InvalidField(message) => Self::InvalidField(message),
+        }
+    }
 }
 
 impl From<CreatureParseError> for crate::FormatError {
@@ -761,18 +790,30 @@ fn parse_u64_value(field: &str, value: &str) -> Result<u64, CreaturePatchError> 
         })
 }
 
-pub(crate) fn parse_cre_with_variant(
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatureHeaderNames {
+    pub long_name: ResolvedStrRef,
+    pub short_name: ResolvedStrRef,
+}
+
+/// Decodes only `long_name` and `short_name` from a CRE header without parsing
+/// soundsets, spells, effects, items, or slots.
+pub fn parse_cre_names(
     bytes: &[u8],
-    resource_name: &str,
     resolver: Option<&dyn StrRefResolver>,
-    game_variant: GameVariant,
-) -> Result<CreatureJson, crate::FormatError> {
+) -> Result<CreatureHeaderNames, crate::FormatError> {
+    parse_cre_names_inner(bytes, resolver).map_err(Into::into)
+}
+
+fn parse_cre_names_inner(
+    bytes: &[u8],
+    resolver: Option<&dyn StrRefResolver>,
+) -> Result<CreatureHeaderNames, CreatureParseError> {
     if bytes.len() < CRE_HEADER_SIZE {
         return Err(CreatureParseError::UnexpectedEof(format!(
             "CRE resource must contain at least {} bytes",
             CRE_HEADER_SIZE
-        ))
-        .into());
+        )));
     }
 
     if &bytes[0..4] != b"CRE " {
@@ -780,8 +821,43 @@ pub(crate) fn parse_cre_with_variant(
             "CRE",
             b"CRE ",
             &bytes[0..4],
-        ))
-        .into());
+        )));
+    }
+
+    Ok(CreatureHeaderNames {
+        long_name: parse_strref(bytes, 0x08, resolver)?,
+        short_name: parse_strref(bytes, 0x0C, resolver)?,
+    })
+}
+
+pub(crate) fn parse_cre_with_variant(
+    bytes: &[u8],
+    resource_name: &str,
+    resolver: Option<&dyn StrRefResolver>,
+    game_variant: GameVariant,
+) -> Result<CreatureJson, crate::FormatError> {
+    parse_cre_inner(bytes, resource_name, resolver, game_variant).map_err(Into::into)
+}
+
+fn parse_cre_inner(
+    bytes: &[u8],
+    resource_name: &str,
+    resolver: Option<&dyn StrRefResolver>,
+    game_variant: GameVariant,
+) -> Result<CreatureJson, CreatureParseError> {
+    if bytes.len() < CRE_HEADER_SIZE {
+        return Err(CreatureParseError::UnexpectedEof(format!(
+            "CRE resource must contain at least {} bytes",
+            CRE_HEADER_SIZE
+        )));
+    }
+
+    if &bytes[0..4] != b"CRE " {
+        return Err(CreatureParseError::InvalidHeader(signature_mismatch(
+            "CRE",
+            b"CRE ",
+            &bytes[0..4],
+        )));
     }
 
     let version = parse_ascii_string(bytes, 4, 4)?;
@@ -799,6 +875,8 @@ pub(crate) fn parse_cre_with_variant(
     let effects_count = parse_u32(bytes, 0x02C8)?;
 
     let soundset = parse_soundset(bytes, resolver)?;
+
+    let variant_block = parse_variant_block(bytes, game_variant)?;
 
     let header = CreatureHeaderJson {
         long_name: parse_strref(bytes, 0x08, resolver)?,
@@ -886,16 +964,21 @@ pub(crate) fn parse_cre_with_variant(
             .to_vec(),
         turn_undead_level: parse_u8(bytes, 0x82)?,
         tracking_skill: parse_u8(bytes, 0x83)?,
-        tracking_target: parse_char_array(bytes, 0x84, 32)?,
-        shield_flags: RawDecodedFlags {
-            raw: parse_u8(bytes, 0x94)? as u32,
-            decoded: decode_shield_flags(parse_u8(bytes, 0x94)?),
-        },
-        field_of_vision: parse_u8(bytes, 0x95)?,
-        attribute_flags: RawDecodedFlags {
-            raw: parse_u32(bytes, 0x96)?,
-            decoded: decode_attribute_flags(parse_u32(bytes, 0x96)?),
-        },
+        tracking_target: variant_block.tracking_target,
+        current_thief_xp: variant_block.current_thief_xp,
+        current_mage_xp: variant_block.current_mage_xp,
+        good_increment: variant_block.good_increment,
+        law_increment: variant_block.law_increment,
+        lady_increment: variant_block.lady_increment,
+        faction: variant_block.faction,
+        team: variant_block.team,
+        species: variant_block.species,
+        dialogue_activation_range: variant_block.dialogue_activation_range,
+        selection_circle_size: variant_block.selection_circle_size,
+        shield_flags: variant_block.shield_flags,
+        field_of_vision: variant_block.field_of_vision,
+        attribute_flags: variant_block.attribute_flags,
+        unused_0x9a: variant_block.unused_0x9a,
         soundset,
         class_levels: CreatureClassLevelsJson {
             first_class: parse_u8(bytes, 0x234)?,
@@ -1023,7 +1106,8 @@ fn parse_known_spells(
         offset,
         count,
         CRE_KNOWN_SPELL_SIZE,
-        |bytes, position| {
+        "CRE",
+        |bytes, position, _| {
             let spell_type = parse_u16(bytes, position + 10)?;
             Ok(CreatureKnownSpellJson {
                 resource: parse_resref_option(bytes, position, 8)?,
@@ -1047,7 +1131,8 @@ fn parse_spell_memorization(
         offset,
         count,
         CRE_MEMORIZATION_INFO_SIZE,
-        |bytes, position| {
+        "CRE",
+        |bytes, position, _| {
             let spell_type = parse_u16(bytes, position + 6)?;
             Ok(CreatureSpellMemorizationJson {
                 spell_level_minus_one: parse_u16(bytes, position)?,
@@ -1074,7 +1159,8 @@ fn parse_memorized_spells(
         offset,
         count,
         CRE_MEMORIZED_SPELL_SIZE,
-        |bytes, position| {
+        "CRE",
+        |bytes, position, _| {
             let flags = parse_u32(bytes, position + 8)?;
             Ok(CreatureMemorizedSpellJson {
                 resource: parse_resref_option(bytes, position, 8)?,
@@ -1109,7 +1195,8 @@ fn parse_effects(
         offset,
         count,
         record_size,
-        |bytes, position| match effect_structure_version {
+        "CRE",
+        |bytes, position, _| match effect_structure_version {
             0 => parse_effect_v1(
                 &bytes[position..position + CRE_EFFECT_V1_SIZE],
                 game_variant,
@@ -1221,20 +1308,27 @@ fn parse_items(
     offset: u32,
     count: u32,
 ) -> Result<Vec<CreatureItemJson>, CreatureParseError> {
-    parse_table(bytes, offset, count, CRE_ITEM_SIZE, |bytes, position| {
-        let flags = parse_u32(bytes, position + 16)?;
-        Ok(CreatureItemJson {
-            resource: parse_resref_option(bytes, position, 8)?,
-            expiration_time_days: parse_u16(bytes, position + 8)?,
-            charges_1: parse_u16(bytes, position + 10)?,
-            charges_2: parse_u16(bytes, position + 12)?,
-            charges_3: parse_u16(bytes, position + 14)?,
-            flags: RawDecodedFlags {
-                raw: flags,
-                decoded: decode_item_flags(flags),
-            },
-        })
-    })
+    parse_table(
+        bytes,
+        offset,
+        count,
+        CRE_ITEM_SIZE,
+        "CRE",
+        |bytes, position, _| {
+            let flags = parse_u32(bytes, position + 16)?;
+            Ok(CreatureItemJson {
+                resource: parse_resref_option(bytes, position, 8)?,
+                expiration_time_days: parse_u16(bytes, position + 8)?,
+                charges_1: parse_u16(bytes, position + 10)?,
+                charges_2: parse_u16(bytes, position + 12)?,
+                charges_3: parse_u16(bytes, position + 14)?,
+                flags: RawDecodedFlags {
+                    raw: flags,
+                    decoded: decode_item_flags(flags),
+                },
+            })
+        },
+    )
 }
 
 fn parse_item_slots(
@@ -1255,10 +1349,11 @@ fn parse_item_slots(
         )));
     }
 
+    let remaining = bytes.len() - start;
     let available_bytes = if items_offset > item_slots_offset {
-        (items_offset - item_slots_offset) as usize
+        ((items_offset - item_slots_offset) as usize).min(remaining)
     } else {
-        bytes.len() - start
+        remaining
     };
     let slot_count = available_bytes / 2;
     let mut slots = Vec::with_capacity(slot_count);
@@ -1283,145 +1378,6 @@ fn slot_name(index: usize, total_slots: usize) -> String {
     } else {
         format!("slot_{index}")
     }
-}
-
-fn parse_table<T, F>(
-    bytes: &[u8],
-    offset: u32,
-    count: u32,
-    record_size: usize,
-    mut parser: F,
-) -> Result<Vec<T>, CreatureParseError>
-where
-    F: FnMut(&[u8], usize) -> Result<T, CreatureParseError>,
-{
-    if count == 0 {
-        return Ok(Vec::new());
-    }
-
-    let start = offset as usize;
-    let total_size = (count as usize).checked_mul(record_size).ok_or_else(|| {
-        CreatureParseError::InvalidField("table count and record size overflow".to_string())
-    })?;
-    let end = start.checked_add(total_size).ok_or_else(|| {
-        CreatureParseError::InvalidField("table offset and size overflow".to_string())
-    })?;
-
-    if end > bytes.len() {
-        return Err(CreatureParseError::UnexpectedEof(format!(
-            "table at {} with {} records of {} bytes exceeds CRE length {}",
-            offset,
-            count,
-            record_size,
-            bytes.len()
-        )));
-    }
-
-    let mut rows = Vec::with_capacity(count as usize);
-    for index in 0..count as usize {
-        let position = start + index * record_size;
-        rows.push(parser(bytes, position)?);
-    }
-    Ok(rows)
-}
-
-fn parse_resref_option(
-    bytes: &[u8],
-    offset: usize,
-    length: usize,
-) -> Result<Option<ResRef>, CreatureParseError> {
-    let raw = bytes.get(offset..offset + length).ok_or_else(|| {
-        CreatureParseError::UnexpectedEof(format!("missing resref at {}", offset))
-    })?;
-    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-    let string = String::from_utf8_lossy(&raw[..end])
-        .trim()
-        .to_ascii_uppercase();
-    if string.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(ResRef::new(string).map_err(|err| {
-            CreatureParseError::InvalidField(err.to_string())
-        })?))
-    }
-}
-
-fn parse_strref(
-    bytes: &[u8],
-    offset: usize,
-    resolver: Option<&dyn StrRefResolver>,
-) -> Result<ResolvedStrRef, CreatureParseError> {
-    let raw = parse_u32(bytes, offset)?;
-    let text = if raw == u32::MAX {
-        None
-    } else {
-        resolver.and_then(|resolver| resolver.resolve_strref(StrRef(raw)))
-    };
-    Ok(ResolvedStrRef {
-        strref: StrRef(raw),
-        text,
-    })
-}
-
-fn parse_ascii_string(
-    bytes: &[u8],
-    offset: usize,
-    length: usize,
-) -> Result<String, CreatureParseError> {
-    let raw = bytes.get(offset..offset + length).ok_or_else(|| {
-        CreatureParseError::UnexpectedEof(format!("missing ascii string at {}", offset))
-    })?;
-    Ok(String::from_utf8_lossy(raw).to_string())
-}
-
-fn parse_char_array(
-    bytes: &[u8],
-    offset: usize,
-    length: usize,
-) -> Result<String, CreatureParseError> {
-    let raw = bytes.get(offset..offset + length).ok_or_else(|| {
-        CreatureParseError::UnexpectedEof(format!("missing char array at {}", offset))
-    })?;
-    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-    Ok(String::from_utf8_lossy(&raw[..end]).trim().to_string())
-}
-
-fn parse_u8(bytes: &[u8], offset: usize) -> Result<u8, CreatureParseError> {
-    bytes.get(offset).copied().ok_or_else(|| {
-        CreatureParseError::UnexpectedEof(format!("unable to read u8 at {}", offset))
-    })
-}
-
-fn parse_i8(bytes: &[u8], offset: usize) -> Result<i8, CreatureParseError> {
-    parse_u8(bytes, offset).map(|value| value as i8)
-}
-
-fn parse_u16(bytes: &[u8], offset: usize) -> Result<u16, CreatureParseError> {
-    let raw = bytes.get(offset..offset + 2).ok_or_else(|| {
-        CreatureParseError::UnexpectedEof(format!("unable to read u16 at {}", offset))
-    })?;
-    Ok(u16::from_le_bytes([raw[0], raw[1]]))
-}
-
-fn parse_i16(bytes: &[u8], offset: usize) -> Result<i16, CreatureParseError> {
-    let raw = bytes.get(offset..offset + 2).ok_or_else(|| {
-        CreatureParseError::UnexpectedEof(format!("unable to read i16 at {}", offset))
-    })?;
-    Ok(i16::from_le_bytes([raw[0], raw[1]]))
-}
-
-fn parse_u32(bytes: &[u8], offset: usize) -> Result<u32, CreatureParseError> {
-    let raw = bytes.get(offset..offset + 4).ok_or_else(|| {
-        CreatureParseError::UnexpectedEof(format!("unable to read u32 at {}", offset))
-    })?;
-    Ok(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
-}
-
-fn parse_i32(bytes: &[u8], offset: usize) -> Result<i32, CreatureParseError> {
-    let raw = bytes.get(offset..offset + 4).ok_or_else(|| {
-        CreatureParseError::UnexpectedEof(format!("unable to read i32 at {}", offset))
-    })?;
-    Ok(i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
 }
 
 fn decode_effect_structure_version(value: u8) -> Option<&'static str> {
@@ -1478,6 +1434,65 @@ fn decode_status_flags(value: u32) -> Vec<String> {
         (0x8000_0000, "Confused"),
     ];
     decode_bits(value, &mapping)
+}
+
+/// The two readings of header bytes `0x84..0xA4`; exactly one side is populated.
+#[derive(Default)]
+struct CreatureVariantBlock {
+    tracking_target: Option<String>,
+    current_thief_xp: Option<u32>,
+    current_mage_xp: Option<u32>,
+    good_increment: Option<u8>,
+    law_increment: Option<u8>,
+    lady_increment: Option<u8>,
+    faction: Option<u8>,
+    team: Option<u8>,
+    species: Option<u8>,
+    dialogue_activation_range: Option<u8>,
+    selection_circle_size: Option<u8>,
+    shield_flags: Option<RawDecodedFlags>,
+    field_of_vision: Option<u8>,
+    attribute_flags: Option<RawDecodedFlags>,
+    unused_0x9a: Option<Vec<u8>>,
+}
+
+fn parse_variant_block(
+    bytes: &[u8],
+    game_variant: GameVariant,
+) -> Result<CreatureVariantBlock, CreatureParseError> {
+    match game_variant {
+        GameVariant::Standard | GameVariant::Iwd => Ok(CreatureVariantBlock {
+            tracking_target: Some(parse_char_array(bytes, 0x84, 32)?),
+            ..CreatureVariantBlock::default()
+        }),
+        GameVariant::Pst => {
+            let shield_raw = parse_u8(bytes, 0x94)?;
+            let attribute_raw = parse_u32(bytes, 0x96)?;
+            Ok(CreatureVariantBlock {
+                tracking_target: None,
+                current_thief_xp: Some(parse_u32(bytes, 0x84)?),
+                current_mage_xp: Some(parse_u32(bytes, 0x88)?),
+                good_increment: Some(parse_u8(bytes, 0x8C)?),
+                law_increment: Some(parse_u8(bytes, 0x8D)?),
+                lady_increment: Some(parse_u8(bytes, 0x8E)?),
+                faction: Some(parse_u8(bytes, 0x8F)?),
+                team: Some(parse_u8(bytes, 0x90)?),
+                species: Some(parse_u8(bytes, 0x91)?),
+                dialogue_activation_range: Some(parse_u8(bytes, 0x92)?),
+                selection_circle_size: Some(parse_u8(bytes, 0x93)?),
+                shield_flags: Some(RawDecodedFlags {
+                    raw: shield_raw as u32,
+                    decoded: decode_shield_flags(shield_raw),
+                }),
+                field_of_vision: Some(parse_u8(bytes, 0x95)?),
+                attribute_flags: Some(RawDecodedFlags {
+                    raw: attribute_raw,
+                    decoded: decode_attribute_flags(attribute_raw),
+                }),
+                unused_0x9a: Some(slice_range(bytes, 0x9A, 10, "CRE unused 0x9A")?.to_vec()),
+            })
+        }
+    }
 }
 
 fn decode_shield_flags(value: u8) -> Vec<String> {
@@ -1562,16 +1577,10 @@ fn decode_kit(value: u32) -> Option<&'static str> {
     }
 }
 
-fn decode_bits(value: u32, mapping: &[(u32, &str)]) -> Vec<String> {
-    mapping
-        .iter()
-        .filter_map(|(bit, label)| (value & bit != 0).then_some((*label).to_string()))
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ie_core::StrRef;
 
     struct NullResolver;
 
@@ -1683,7 +1692,7 @@ mod tests {
             creature.header.small_portrait.as_ref().map(|r| r.as_str()),
             Some("SMALL")
         );
-        assert_eq!(creature.header.tracking_target, "GORION");
+        assert_eq!(creature.header.tracking_target.as_deref(), Some("GORION"));
         assert_eq!(creature.header.soundset[0].strref.0, 3);
         assert_eq!(creature.header.kit.decoded.as_deref(), Some("Berserker"));
         assert_eq!(
@@ -1830,6 +1839,129 @@ mod tests {
         .expect_err("invalid resref should fail");
 
         assert!(error.to_string().contains("exceeds 8 characters"));
+    }
+
+    #[test]
+    fn standard_cre_long_tracking_target_does_not_bleed_into_pst_fields() {
+        let mut bytes = vec![0u8; CRE_HEADER_SIZE];
+        bytes[0..4].copy_from_slice(b"CRE ");
+        bytes[4..8].copy_from_slice(b"V1.0");
+        // 24 chars spanning 0x84..0x9C, across the bytes PSTEE reads as
+        // XP, faction/team/species, and shield/attribute flags.
+        bytes[0x84..0x9C].copy_from_slice(b"BELHIFET_COMMANDER_12345");
+
+        let creature = parse_cre_with_variant(&bytes, "LONGTRK.CRE", None, GameVariant::Standard)
+            .expect("CRE should parse");
+        let header = &creature.header;
+
+        assert_eq!(
+            header.tracking_target.as_deref(),
+            Some("BELHIFET_COMMANDER_12345")
+        );
+        // PSTEE-only readings are absent, not zero-filled.
+        assert_eq!(header.current_thief_xp, None);
+        assert_eq!(header.current_mage_xp, None);
+        assert_eq!(header.faction, None);
+        assert_eq!(header.selection_circle_size, None);
+        assert!(header.shield_flags.is_none());
+        assert_eq!(header.field_of_vision, None);
+        assert!(header.attribute_flags.is_none());
+        assert_eq!(header.unused_0x9a, None);
+    }
+
+    #[test]
+    fn pst_cre_decodes_pstee_block_instead_of_tracking_target() {
+        let mut bytes = vec![0u8; CRE_HEADER_SIZE];
+        bytes[0..4].copy_from_slice(b"CRE ");
+        bytes[4..8].copy_from_slice(b"V1.0");
+        bytes[0x84..0x88].copy_from_slice(&1_500u32.to_le_bytes());
+        bytes[0x88..0x8C].copy_from_slice(&2_750u32.to_le_bytes());
+        bytes[0x8C] = 1; // GOOD increment
+        bytes[0x8D] = 2; // LAW increment
+        bytes[0x8E] = 3; // LADY increment
+        bytes[0x8F] = 4; // faction
+        bytes[0x90] = 5; // team
+        bytes[0x91] = 6; // species
+        bytes[0x92] = 7; // dialogue activation range
+        bytes[0x93] = 8; // selection circle size
+        bytes[0x94] = 0x03;
+        bytes[0x95] = 14;
+        bytes[0x96..0x9A].copy_from_slice(&0x0000_0202u32.to_le_bytes());
+        bytes[0x9A..0xA4].copy_from_slice(&[0xAA; 10]);
+
+        let creature = parse_cre_with_variant(&bytes, "MORTE.CRE", None, GameVariant::Pst)
+            .expect("PST CRE should parse");
+        let header = &creature.header;
+
+        assert_eq!(header.tracking_target, None);
+        assert_eq!(header.current_thief_xp, Some(1_500));
+        assert_eq!(header.current_mage_xp, Some(2_750));
+        assert_eq!(header.good_increment, Some(1));
+        assert_eq!(header.law_increment, Some(2));
+        assert_eq!(header.lady_increment, Some(3));
+        assert_eq!(header.faction, Some(4));
+        assert_eq!(header.team, Some(5));
+        assert_eq!(header.species, Some(6));
+        assert_eq!(header.dialogue_activation_range, Some(7));
+        assert_eq!(header.selection_circle_size, Some(8));
+        let shield_flags = header.shield_flags.as_ref().expect("PST has shield flags");
+        assert_eq!(shield_flags.raw, 0x03);
+        assert_eq!(
+            shield_flags.decoded,
+            vec!["NormalShield", "BlackBarbedShield"]
+        );
+        assert_eq!(header.field_of_vision, Some(14));
+        let attribute_flags = header
+            .attribute_flags
+            .as_ref()
+            .expect("PST has attribute flags");
+        assert_eq!(attribute_flags.raw, 0x0000_0202);
+        assert_eq!(attribute_flags.decoded, vec!["Translucent", "Invulnerable"]);
+        assert_eq!(header.unused_0x9a.as_deref(), Some(&[0xAA; 10][..]));
+    }
+
+    #[test]
+    fn parse_item_slots_clamps_corrupt_items_offset_without_oom() {
+        let mut bytes = vec![0u8; CRE_HEADER_SIZE + 8];
+        bytes[0..4].copy_from_slice(b"CRE ");
+        bytes[4..8].copy_from_slice(b"V1.0");
+        bytes[0x02B8..0x02BC].copy_from_slice(&(CRE_HEADER_SIZE as u32).to_le_bytes());
+        bytes[0x02BC..0x02C0].copy_from_slice(&u32::MAX.to_le_bytes());
+        bytes[0x02C0..0x02C4].copy_from_slice(&0u32.to_le_bytes());
+        for slot in 0..4 {
+            let offset = CRE_HEADER_SIZE + slot * 2;
+            bytes[offset..offset + 2].copy_from_slice(&u16::MAX.to_le_bytes());
+        }
+
+        let creature = parse_cre_with_variant(&bytes, "CLAMP.CRE", None, GameVariant::Standard)
+            .expect("clamped item slots should parse without OOM");
+        assert_eq!(creature.item_slots.len(), 4);
+    }
+
+    #[test]
+    fn parse_cre_names_decodes_only_header_names() {
+        struct EchoResolver;
+        impl StrRefResolver for EchoResolver {
+            fn resolve_strref(&self, strref: StrRef) -> Option<String> {
+                Some(format!("str#{}", strref.0))
+            }
+        }
+
+        let mut bytes = vec![0u8; CRE_HEADER_SIZE];
+        bytes[0..4].copy_from_slice(b"CRE ");
+        bytes[4..8].copy_from_slice(b"V1.0");
+        bytes[0x08..0x0C].copy_from_slice(&100u32.to_le_bytes());
+        bytes[0x0C..0x10].copy_from_slice(&200u32.to_le_bytes());
+        // Corrupt table offset that full CRE parsing would reject.
+        bytes[0x02A0..0x02A4].copy_from_slice(&u32::MAX.to_le_bytes());
+        bytes[0x02A4..0x02A8].copy_from_slice(&1u32.to_le_bytes());
+
+        let names = parse_cre_names(&bytes, Some(&EchoResolver))
+            .expect("header-only name decode should succeed");
+        assert_eq!(names.long_name.strref, StrRef(100));
+        assert_eq!(names.long_name.text.as_deref(), Some("str#100"));
+        assert_eq!(names.short_name.strref, StrRef(200));
+        assert_eq!(names.short_name.text.as_deref(), Some("str#200"));
     }
 
     fn patchable_cre() -> Vec<u8> {

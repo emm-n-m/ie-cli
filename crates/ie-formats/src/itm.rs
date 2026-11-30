@@ -1,7 +1,10 @@
-use crate::common::signature_mismatch;
+use crate::common::{
+    BinaryError, parse_ascii_string, parse_i16, parse_i32, parse_resref_option, parse_strref,
+    parse_u8, parse_u16, parse_u32, signature_mismatch,
+};
 use crate::effects::{decode_effect_opcode, decode_effect_target_type, decode_effect_timing};
 use crate::{RawDecoded, RawDecodedFlags};
-use ie_core::{GameVariant, ResRef, ResolvedStrRef, ResourceType, StrRef, StrRefResolver};
+use ie_core::{GameVariant, ResRef, ResolvedStrRef, ResourceType, StrRefResolver};
 use serde::Serialize;
 use thiserror::Error;
 
@@ -131,6 +134,15 @@ pub enum ItemParseError {
     InvalidField(String),
 }
 
+impl From<BinaryError> for ItemParseError {
+    fn from(err: BinaryError) -> Self {
+        match err {
+            BinaryError::UnexpectedEof(message) => Self::UnexpectedEof(message),
+            BinaryError::InvalidField(message) => Self::InvalidField(message),
+        }
+    }
+}
+
 impl From<ItemParseError> for crate::FormatError {
     fn from(err: ItemParseError) -> Self {
         crate::FormatError::Parse(err.to_string())
@@ -143,12 +155,20 @@ pub(crate) fn parse_itm_with_variant(
     resolver: Option<&dyn StrRefResolver>,
     game_variant: GameVariant,
 ) -> Result<ItemJson, crate::FormatError> {
+    parse_itm_inner(bytes, resource_name, resolver, game_variant).map_err(Into::into)
+}
+
+fn parse_itm_inner(
+    bytes: &[u8],
+    resource_name: &str,
+    resolver: Option<&dyn StrRefResolver>,
+    game_variant: GameVariant,
+) -> Result<ItemJson, ItemParseError> {
     if bytes.len() < ITM_HEADER_SIZE {
         return Err(ItemParseError::UnexpectedEof(format!(
             "ITM resource must contain at least {} bytes",
             ITM_HEADER_SIZE
-        ))
-        .into());
+        )));
     }
 
     if &bytes[0..4] != b"ITM " {
@@ -156,8 +176,7 @@ pub(crate) fn parse_itm_with_variant(
             "ITM",
             b"ITM ",
             &bytes[0..4],
-        ))
-        .into());
+        )));
     }
 
     let version = parse_ascii_string(bytes, 4, 4)?;
@@ -165,8 +184,7 @@ pub(crate) fn parse_itm_with_variant(
         return Err(ItemParseError::UnexpectedEof(format!(
             "ITM V1.1 resource must contain at least {} header bytes",
             ITM_V11_HEADER_SIZE
-        ))
-        .into());
+        )));
     }
     let general_name = parse_strref(bytes, 0x08, resolver)?;
     let identified_name = parse_strref(bytes, 0x0C, resolver)?;
@@ -583,91 +601,6 @@ fn parse_ability(
     })
 }
 
-fn parse_resref_option(
-    bytes: &[u8],
-    offset: usize,
-    length: usize,
-) -> Result<Option<ResRef>, ItemParseError> {
-    let raw = bytes
-        .get(offset..offset + length)
-        .ok_or_else(|| ItemParseError::UnexpectedEof(format!("missing resref at {}", offset)))?;
-
-    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-    let string = String::from_utf8_lossy(&raw[..end])
-        .trim()
-        .to_ascii_uppercase();
-    if string.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(ResRef::new(string).map_err(|err| {
-            ItemParseError::InvalidField(err.to_string())
-        })?))
-    }
-}
-
-fn parse_strref(
-    bytes: &[u8],
-    offset: usize,
-    resolver: Option<&dyn StrRefResolver>,
-) -> Result<ResolvedStrRef, ItemParseError> {
-    let raw = parse_u32(bytes, offset)?;
-    let text = if raw == u32::MAX {
-        None
-    } else {
-        resolver.and_then(|resolver| resolver.resolve_strref(StrRef(raw)))
-    };
-    Ok(ResolvedStrRef {
-        strref: StrRef(raw),
-        text,
-    })
-}
-
-fn parse_ascii_string(
-    bytes: &[u8],
-    offset: usize,
-    length: usize,
-) -> Result<String, ItemParseError> {
-    let raw = bytes.get(offset..offset + length).ok_or_else(|| {
-        ItemParseError::UnexpectedEof(format!("missing ascii string at {}", offset))
-    })?;
-    Ok(String::from_utf8_lossy(raw).to_string())
-}
-
-fn parse_u8(bytes: &[u8], offset: usize) -> Result<u8, ItemParseError> {
-    bytes
-        .get(offset)
-        .copied()
-        .ok_or_else(|| ItemParseError::UnexpectedEof(format!("unable to read u8 at {}", offset)))
-}
-
-fn parse_u16(bytes: &[u8], offset: usize) -> Result<u16, ItemParseError> {
-    let raw = bytes.get(offset..offset + 2).ok_or_else(|| {
-        ItemParseError::UnexpectedEof(format!("unable to read u16 at {}", offset))
-    })?;
-    Ok(u16::from_le_bytes([raw[0], raw[1]]))
-}
-
-fn parse_u32(bytes: &[u8], offset: usize) -> Result<u32, ItemParseError> {
-    let raw = bytes.get(offset..offset + 4).ok_or_else(|| {
-        ItemParseError::UnexpectedEof(format!("unable to read u32 at {}", offset))
-    })?;
-    Ok(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
-}
-
-fn parse_i16(bytes: &[u8], offset: usize) -> Result<i16, ItemParseError> {
-    let raw = bytes.get(offset..offset + 2).ok_or_else(|| {
-        ItemParseError::UnexpectedEof(format!("unable to read i16 at {}", offset))
-    })?;
-    Ok(i16::from_le_bytes([raw[0], raw[1]]))
-}
-
-fn parse_i32(bytes: &[u8], offset: usize) -> Result<i32, ItemParseError> {
-    let raw = bytes.get(offset..offset + 4).ok_or_else(|| {
-        ItemParseError::UnexpectedEof(format!("unable to read i32 at {}", offset))
-    })?;
-    Ok(i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
-}
-
 fn decode_item_category(value: u16) -> Option<&'static str> {
     match value {
         0x00 => Some("BooksMisc"),
@@ -869,6 +802,7 @@ fn decode_ability_flags(value: u32) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ie_core::StrRef;
 
     struct NullResolver;
     impl StrRefResolver for NullResolver {
@@ -901,9 +835,11 @@ mod tests {
         let error = parse_itm_with_variant(&bytes, "SHORT.ITM", None, GameVariant::Standard)
             .expect_err("truncated ITM ability table should fail");
 
-        assert!(error
-            .to_string()
-            .contains("ability table exceeds ITM length"));
+        assert!(
+            error
+                .to_string()
+                .contains("ability table exceeds ITM length")
+        );
     }
 
     #[test]

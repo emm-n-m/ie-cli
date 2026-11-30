@@ -1,4 +1,7 @@
-use crate::common::signature_mismatch;
+use crate::common::{
+    BinaryError, decode_bits, parse_ascii_string, parse_char_array, parse_i32, parse_resref_option,
+    parse_table, parse_u8, parse_u16, parse_u32, signature_mismatch,
+};
 use crate::{RawDecoded, RawDecodedFlags};
 use ie_core::{
     CreatureResourceLink, ResRef, ResourceLink, ResourceLinkResolver, ResourceType, ScriptSlots,
@@ -146,6 +149,15 @@ pub enum AreaParseError {
     InvalidField(String),
 }
 
+impl From<BinaryError> for AreaParseError {
+    fn from(err: BinaryError) -> Self {
+        match err {
+            BinaryError::UnexpectedEof(message) => Self::UnexpectedEof(message),
+            BinaryError::InvalidField(message) => Self::InvalidField(message),
+        }
+    }
+}
+
 impl From<AreaParseError> for crate::FormatError {
     fn from(err: AreaParseError) -> Self {
         crate::FormatError::Parse(err.to_string())
@@ -157,12 +169,19 @@ pub fn parse_are(
     resource_name: &str,
     links: Option<&dyn ResourceLinkResolver>,
 ) -> Result<AreaJson, crate::FormatError> {
+    parse_are_inner(bytes, resource_name, links).map_err(Into::into)
+}
+
+fn parse_are_inner(
+    bytes: &[u8],
+    resource_name: &str,
+    links: Option<&dyn ResourceLinkResolver>,
+) -> Result<AreaJson, AreaParseError> {
     if bytes.len() < ARE_HEADER_SIZE {
         return Err(AreaParseError::UnexpectedEof(format!(
             "ARE resource must contain at least {} bytes",
             ARE_HEADER_SIZE
-        ))
-        .into());
+        )));
     }
 
     if &bytes[0..4] != b"AREA" {
@@ -170,15 +189,14 @@ pub fn parse_are(
             "AREA",
             b"AREA",
             &bytes[0..4],
-        ))
-        .into());
+        )));
     }
 
     let version = parse_ascii_string(bytes, 4, 4)?;
     if version != "V1.0" {
-        return Err(
-            AreaParseError::InvalidHeader(format!("unsupported ARE version {version}")).into(),
-        );
+        return Err(AreaParseError::InvalidHeader(format!(
+            "unsupported ARE version {version}"
+        )));
     }
 
     let actors_offset = parse_u32(bytes, 0x54)?;
@@ -267,6 +285,7 @@ fn parse_actors(
         offset,
         count as u32,
         ARE_ACTOR_SIZE,
+        "ARE",
         |bytes, position, index| {
             let flags = parse_u32(bytes, position + 0x28)?;
             let is_random_monster = parse_u16(bytes, position + 0x2C)?;
@@ -336,6 +355,7 @@ fn parse_entrances(
         offset,
         count,
         ARE_ENTRANCE_SIZE,
+        "ARE",
         |bytes, position, index| {
             Ok(AreaEntranceJson {
                 index,
@@ -361,6 +381,7 @@ fn parse_regions(
         offset,
         count as u32,
         ARE_REGION_SIZE,
+        "ARE",
         |bytes, position, index| {
             let region_type_raw = parse_u16(bytes, position + 0x20)?;
             let flags = parse_u32(bytes, position + 0x60)?;
@@ -473,114 +494,6 @@ fn missing_resource_link(resref: &ResRef, resource_type: ResourceType) -> Resour
     }
 }
 
-fn parse_table<T, F>(
-    bytes: &[u8],
-    offset: u32,
-    count: u32,
-    record_size: usize,
-    mut parser: F,
-) -> Result<Vec<T>, AreaParseError>
-where
-    F: FnMut(&[u8], usize, usize) -> Result<T, AreaParseError>,
-{
-    if count == 0 {
-        return Ok(Vec::new());
-    }
-
-    let start = offset as usize;
-    let total_size = (count as usize).checked_mul(record_size).ok_or_else(|| {
-        AreaParseError::InvalidField("table count and record size overflow".to_string())
-    })?;
-    let end = start.checked_add(total_size).ok_or_else(|| {
-        AreaParseError::InvalidField("table offset and size overflow".to_string())
-    })?;
-
-    if end > bytes.len() {
-        return Err(AreaParseError::UnexpectedEof(format!(
-            "table at {} with {} records of {} bytes exceeds ARE length {}",
-            offset,
-            count,
-            record_size,
-            bytes.len()
-        )));
-    }
-
-    let mut rows = Vec::with_capacity(count as usize);
-    for index in 0..count as usize {
-        let position = start + index * record_size;
-        rows.push(parser(bytes, position, index)?);
-    }
-    Ok(rows)
-}
-
-fn parse_resref_option(
-    bytes: &[u8],
-    offset: usize,
-    length: usize,
-) -> Result<Option<ResRef>, AreaParseError> {
-    let raw = bytes
-        .get(offset..offset + length)
-        .ok_or_else(|| AreaParseError::UnexpectedEof(format!("missing resref at {}", offset)))?;
-    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-    let string = String::from_utf8_lossy(&raw[..end])
-        .trim()
-        .to_ascii_uppercase();
-    if string.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(ResRef::new(string).map_err(|err| {
-            AreaParseError::InvalidField(err.to_string())
-        })?))
-    }
-}
-
-fn parse_ascii_string(
-    bytes: &[u8],
-    offset: usize,
-    length: usize,
-) -> Result<String, AreaParseError> {
-    let raw = bytes.get(offset..offset + length).ok_or_else(|| {
-        AreaParseError::UnexpectedEof(format!("missing ascii string at {}", offset))
-    })?;
-    Ok(String::from_utf8_lossy(raw).to_string())
-}
-
-fn parse_char_array(bytes: &[u8], offset: usize, length: usize) -> Result<String, AreaParseError> {
-    let raw = bytes.get(offset..offset + length).ok_or_else(|| {
-        AreaParseError::UnexpectedEof(format!("missing char array at {}", offset))
-    })?;
-    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-    Ok(String::from_utf8_lossy(&raw[..end]).trim().to_string())
-}
-
-fn parse_u8(bytes: &[u8], offset: usize) -> Result<u8, AreaParseError> {
-    bytes
-        .get(offset)
-        .copied()
-        .ok_or_else(|| AreaParseError::UnexpectedEof(format!("unable to read u8 at {}", offset)))
-}
-
-fn parse_u16(bytes: &[u8], offset: usize) -> Result<u16, AreaParseError> {
-    let raw = bytes.get(offset..offset + 2).ok_or_else(|| {
-        AreaParseError::UnexpectedEof(format!("unable to read u16 at {}", offset))
-    })?;
-    Ok(u16::from_le_bytes([raw[0], raw[1]]))
-}
-
-fn parse_u32(bytes: &[u8], offset: usize) -> Result<u32, AreaParseError> {
-    let raw = bytes.get(offset..offset + 4).ok_or_else(|| {
-        AreaParseError::UnexpectedEof(format!("unable to read u32 at {}", offset))
-    })?;
-    Ok(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
-}
-
-fn parse_i32(bytes: &[u8], offset: usize) -> Result<i32, AreaParseError> {
-    let raw = bytes.get(offset..offset + 4).ok_or_else(|| {
-        AreaParseError::UnexpectedEof(format!("unable to read i32 at {}", offset))
-    })?;
-    Ok(i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
-}
-
 fn decode_area_flags(value: u32) -> Vec<String> {
     decode_bits(
         value,
@@ -668,13 +581,6 @@ fn decode_random_monster(value: u16) -> Option<&'static str> {
     }
 }
 
-fn decode_bits(value: u32, mapping: &[(u32, &str)]) -> Vec<String> {
-    mapping
-        .iter()
-        .filter_map(|(bit, label)| (value & bit != 0).then_some((*label).to_string()))
-        .collect()
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AreaScalarPatch {
     pub field: String,
@@ -695,6 +601,12 @@ pub enum AreaPatchError {
     UnknownRegion { selector: String },
     #[error(transparent)]
     Parse(#[from] AreaParseError),
+}
+
+impl From<BinaryError> for AreaPatchError {
+    fn from(err: BinaryError) -> Self {
+        Self::Parse(err.into())
+    }
 }
 
 impl From<AreaPatchError> for crate::FormatError {

@@ -397,11 +397,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .map(|_| TlkResolver::new(&installation))
                 .transpose()?;
             let ids_resolver = FileBackedIdsResolver::new(locator.clone());
-            let link_resolver = CliResourceLinkResolver {
-                locator: &locator,
-                tlk_resolver: tlk_resolver.as_ref(),
-                source,
-            };
+            let link_resolver =
+                CliResourceLinkResolver::new(&locator, tlk_resolver.as_ref(), source);
 
             match args.format {
                 OutputFormat::Json => {
@@ -924,11 +921,7 @@ mod tests {
         let installation =
             GameInstallation::discover(fixture.root()).expect("synthetic installation should work");
         let locator = ResourceLocator::new(installation).expect("KEY should parse");
-        let resolver = CliResourceLinkResolver {
-            locator: &locator,
-            tlk_resolver: None,
-            source: ResourceSource::Bif,
-        };
+        let resolver = CliResourceLinkResolver::new(&locator, None, ResourceSource::Bif);
 
         let link = resolver.resolve_resource_link(
             &ResRef::new("KIRINH").expect("resref should parse"),
@@ -944,6 +937,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn link_resolver_reads_and_caches_creature_header_names() {
+        let fixture = TestInstallation::new("link-cre-names-cache");
+        let mut cre = vec![0u8; 0x2D4];
+        cre[0..8].copy_from_slice(b"CRE V1.0");
+        cre[0x08..0x0C].copy_from_slice(&42u32.to_le_bytes());
+        cre[0x0C..0x10].copy_from_slice(&7u32.to_le_bytes());
+        fixture.write_archive_install("data/creatures.bif", "KIRINH.CRE", &cre);
+        fixture.write_override("KIRINH.CRE", &cre);
+
+        let installation =
+            GameInstallation::discover(fixture.root()).expect("synthetic installation should work");
+        let locator = ResourceLocator::new(installation).expect("KEY should parse");
+        let resolver = CliResourceLinkResolver::new(&locator, None, ResourceSource::Override);
+        let resref = ResRef::new("KIRINH").expect("resref should parse");
+
+        let first = resolver.resolve_creature_link(&resref);
+        assert!(first.link.exists);
+        assert_eq!(first.long_name.as_ref().map(|s| s.strref.0), Some(42));
+        assert_eq!(first.short_name.as_ref().map(|s| s.strref.0), Some(7));
+
+        // Remove the override file; the cached entry should still resolve cleanly.
+        fs::remove_file(fixture.root().join("override/KIRINH.CRE"))
+            .expect("override file should be removable");
+        let second = resolver.resolve_creature_link(&resref);
+        assert_eq!(first, second);
+    }
+
     struct TestInstallation {
         root: PathBuf,
     }
@@ -955,10 +976,7 @@ mod tests {
                 .duration_since(UNIX_EPOCH)
                 .expect("clock should be monotonic")
                 .as_nanos();
-            root.push(format!(
-                "iecli-cli-{label}-{unique}-{}",
-                std::process::id()
-            ));
+            root.push(format!("iecli-cli-{label}-{unique}-{}", std::process::id()));
             fs::create_dir_all(&root).expect("temporary installation root should be creatable");
             Self { root }
         }

@@ -417,19 +417,21 @@ impl ResourceLocator {
 
     fn override_entries(&self) -> Result<Vec<ListedResource>, IoError> {
         let mut entries = Vec::new();
+        let index = self.override_index();
 
-        for override_dir in &self.installation.override_dirs {
-            let mut dir_entries = fs::read_dir(override_dir)
-                .map_err(IoError::FileIo)?
-                .filter_map(|entry| entry.ok())
-                .filter(|entry| entry.path().is_file())
-                .collect::<Vec<_>>();
-            dir_entries
-                .sort_by_key(|entry| entry.file_name().to_string_lossy().to_ascii_lowercase());
+        for by_name in &index.by_dir {
+            let mut paths = by_name.values().cloned().collect::<Vec<_>>();
+            paths.sort_by_key(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().to_ascii_lowercase())
+                    .unwrap_or_default()
+            });
 
-            for entry in dir_entries {
-                let file_name = entry.file_name().to_string_lossy().to_string();
-                let Ok(resource) = ResourceName::parse(&file_name) else {
+            for path in paths {
+                let Some(file_name) = path.file_name().map(|name| name.to_string_lossy()) else {
+                    continue;
+                };
+                let Ok(resource) = ResourceName::parse(file_name.as_ref()) else {
                     continue;
                 };
 
@@ -438,14 +440,26 @@ impl ResourceLocator {
                     resref: resource.resref().as_str().to_string(),
                     extension: resource.extension().to_string(),
                     source_kind: SourceKind::Override,
-                    source_path: entry.path(),
+                    source_path: path,
                 });
             }
         }
 
-        for archive in self.installation.dlc_archives.iter().rev() {
-            for (file_name, interior) in archive.override_entries() {
-                let Ok(resource) = ResourceName::parse(&file_name) else {
+        for (archive, by_name) in self
+            .installation
+            .dlc_archives
+            .iter()
+            .zip(index.dlc_by_archive.iter())
+            .rev()
+        {
+            let mut pairs = by_name
+                .iter()
+                .map(|(upper, interior)| (upper.as_str(), interior.as_str()))
+                .collect::<Vec<_>>();
+            pairs.sort();
+
+            for (file_name, interior) in pairs {
+                let Ok(resource) = ResourceName::parse(file_name) else {
                     continue;
                 };
                 entries.push(ListedResource {
@@ -453,7 +467,7 @@ impl ResourceLocator {
                     resref: resource.resref().as_str().to_string(),
                     extension: resource.extension().to_string(),
                     source_kind: SourceKind::Dlc,
-                    source_path: archive.display_path(&interior),
+                    source_path: archive.display_path(interior),
                 });
             }
         }

@@ -1,6 +1,9 @@
-use crate::common::signature_mismatch;
+use crate::common::{
+    BinaryError, decode_bits, parse_ascii_string, parse_resref_option, parse_strref, parse_table,
+    parse_u16, parse_u32, signature_mismatch,
+};
 use crate::{RawDecoded, RawDecodedFlags};
-use ie_core::{ResRef, ResolvedStrRef, ResourceType, StrRef, StrRefResolver};
+use ie_core::{ResRef, ResolvedStrRef, ResourceType, StrRefResolver};
 use serde::Serialize;
 use thiserror::Error;
 
@@ -100,6 +103,15 @@ pub enum StoreParseError {
     InvalidField(String),
 }
 
+impl From<BinaryError> for StoreParseError {
+    fn from(err: BinaryError) -> Self {
+        match err {
+            BinaryError::UnexpectedEof(message) => Self::UnexpectedEof(message),
+            BinaryError::InvalidField(message) => Self::InvalidField(message),
+        }
+    }
+}
+
 impl From<StoreParseError> for crate::FormatError {
     fn from(err: StoreParseError) -> Self {
         crate::FormatError::Parse(err.to_string())
@@ -111,12 +123,19 @@ pub fn parse_sto(
     resource_name: &str,
     resolver: Option<&dyn StrRefResolver>,
 ) -> Result<StoreJson, crate::FormatError> {
+    parse_sto_inner(bytes, resource_name, resolver).map_err(Into::into)
+}
+
+fn parse_sto_inner(
+    bytes: &[u8],
+    resource_name: &str,
+    resolver: Option<&dyn StrRefResolver>,
+) -> Result<StoreJson, StoreParseError> {
     if bytes.len() < STO_HEADER_SIZE {
         return Err(StoreParseError::UnexpectedEof(format!(
             "STO resource must contain at least {} bytes",
             STO_HEADER_SIZE
-        ))
-        .into());
+        )));
     }
 
     if &bytes[0..4] != b"STOR" {
@@ -124,8 +143,7 @@ pub fn parse_sto(
             "STOR",
             b"STOR",
             &bytes[0..4],
-        ))
-        .into());
+        )));
     }
 
     let version = parse_ascii_string(bytes, 4, 4)?;
@@ -215,22 +233,29 @@ fn parse_items_for_sale(
     offset: u32,
     count: u32,
 ) -> Result<Vec<StoreItemJson>, StoreParseError> {
-    parse_table(bytes, offset, count, STO_ITEM_SIZE, |bytes, position| {
-        let flags = parse_u32(bytes, position + 0x10)?;
-        Ok(StoreItemJson {
-            resource: parse_resref_option(bytes, position, 8)?,
-            expiration_time: parse_u16(bytes, position + 0x08)?,
-            charges_1: parse_u16(bytes, position + 0x0A)?,
-            charges_2: parse_u16(bytes, position + 0x0C)?,
-            charges_3: parse_u16(bytes, position + 0x0E)?,
-            flags: RawDecodedFlags {
-                raw: flags,
-                decoded: decode_item_flags(flags),
-            },
-            stock_count: parse_u32(bytes, position + 0x14)?,
-            infinite_supply: parse_u32(bytes, position + 0x18)? != 0,
-        })
-    })
+    parse_table(
+        bytes,
+        offset,
+        count,
+        STO_ITEM_SIZE,
+        "STO",
+        |bytes, position, _| {
+            let flags = parse_u32(bytes, position + 0x10)?;
+            Ok(StoreItemJson {
+                resource: parse_resref_option(bytes, position, 8)?,
+                expiration_time: parse_u16(bytes, position + 0x08)?,
+                charges_1: parse_u16(bytes, position + 0x0A)?,
+                charges_2: parse_u16(bytes, position + 0x0C)?,
+                charges_3: parse_u16(bytes, position + 0x0E)?,
+                flags: RawDecodedFlags {
+                    raw: flags,
+                    decoded: decode_item_flags(flags),
+                },
+                stock_count: parse_u32(bytes, position + 0x14)?,
+                infinite_supply: parse_u32(bytes, position + 0x18)? != 0,
+            })
+        },
+    )
 }
 
 fn parse_drinks(
@@ -239,14 +264,21 @@ fn parse_drinks(
     count: u32,
     resolver: Option<&dyn StrRefResolver>,
 ) -> Result<Vec<StoreDrinkJson>, StoreParseError> {
-    parse_table(bytes, offset, count, STO_DRINK_SIZE, |bytes, position| {
-        Ok(StoreDrinkJson {
-            rumour_resource: parse_resref_option(bytes, position, 8)?,
-            name: parse_strref(bytes, position + 8, resolver)?,
-            price: parse_u32(bytes, position + 0x0C)?,
-            alcoholic_strength: parse_u32(bytes, position + 0x10)?,
-        })
-    })
+    parse_table(
+        bytes,
+        offset,
+        count,
+        STO_DRINK_SIZE,
+        "STO",
+        |bytes, position, _| {
+            Ok(StoreDrinkJson {
+                rumour_resource: parse_resref_option(bytes, position, 8)?,
+                name: parse_strref(bytes, position + 8, resolver)?,
+                price: parse_u32(bytes, position + 0x0C)?,
+                alcoholic_strength: parse_u32(bytes, position + 0x10)?,
+            })
+        },
+    )
 }
 
 fn parse_cures(
@@ -254,12 +286,19 @@ fn parse_cures(
     offset: u32,
     count: u32,
 ) -> Result<Vec<StoreCureJson>, StoreParseError> {
-    parse_table(bytes, offset, count, STO_CURE_SIZE, |bytes, position| {
-        Ok(StoreCureJson {
-            spell_resource: parse_resref_option(bytes, position, 8)?,
-            price: parse_u32(bytes, position + 8)?,
-        })
-    })
+    parse_table(
+        bytes,
+        offset,
+        count,
+        STO_CURE_SIZE,
+        "STO",
+        |bytes, position, _| {
+            Ok(StoreCureJson {
+                spell_resource: parse_resref_option(bytes, position, 8)?,
+                price: parse_u32(bytes, position + 8)?,
+            })
+        },
+    )
 }
 
 fn parse_purchased_categories(
@@ -272,7 +311,8 @@ fn parse_purchased_categories(
         offset,
         count,
         STO_PURCHASED_ITEM_SIZE,
-        |bytes, position| {
+        "STO",
+        |bytes, position, _| {
             let raw = parse_u32(bytes, position)?;
             Ok(StorePurchasedCategoryJson {
                 raw,
@@ -280,108 +320,6 @@ fn parse_purchased_categories(
             })
         },
     )
-}
-
-fn parse_table<T, F>(
-    bytes: &[u8],
-    offset: u32,
-    count: u32,
-    record_size: usize,
-    mut parser: F,
-) -> Result<Vec<T>, StoreParseError>
-where
-    F: FnMut(&[u8], usize) -> Result<T, StoreParseError>,
-{
-    if count == 0 {
-        return Ok(Vec::new());
-    }
-
-    let start = offset as usize;
-    let total_size = (count as usize).checked_mul(record_size).ok_or_else(|| {
-        StoreParseError::InvalidField("table count and record size overflow".to_string())
-    })?;
-    let end = start.checked_add(total_size).ok_or_else(|| {
-        StoreParseError::InvalidField("table offset and size overflow".to_string())
-    })?;
-    if end > bytes.len() {
-        return Err(StoreParseError::UnexpectedEof(format!(
-            "table at {} with {} records of {} bytes exceeds STO length {}",
-            offset,
-            count,
-            record_size,
-            bytes.len()
-        )));
-    }
-
-    let mut rows = Vec::with_capacity(count as usize);
-    for index in 0..count as usize {
-        let position = start + index * record_size;
-        rows.push(parser(bytes, position)?);
-    }
-    Ok(rows)
-}
-
-fn parse_resref_option(
-    bytes: &[u8],
-    offset: usize,
-    length: usize,
-) -> Result<Option<ResRef>, StoreParseError> {
-    let raw = bytes
-        .get(offset..offset + length)
-        .ok_or_else(|| StoreParseError::UnexpectedEof(format!("missing resref at {}", offset)))?;
-    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-    let string = String::from_utf8_lossy(&raw[..end])
-        .trim()
-        .to_ascii_uppercase();
-    if string.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(ResRef::new(string).map_err(|err| {
-            StoreParseError::InvalidField(err.to_string())
-        })?))
-    }
-}
-
-fn parse_strref(
-    bytes: &[u8],
-    offset: usize,
-    resolver: Option<&dyn StrRefResolver>,
-) -> Result<ResolvedStrRef, StoreParseError> {
-    let raw = parse_u32(bytes, offset)?;
-    let text = if raw == u32::MAX {
-        None
-    } else {
-        resolver.and_then(|resolver| resolver.resolve_strref(StrRef(raw)))
-    };
-    Ok(ResolvedStrRef {
-        strref: StrRef(raw),
-        text,
-    })
-}
-
-fn parse_ascii_string(
-    bytes: &[u8],
-    offset: usize,
-    length: usize,
-) -> Result<String, StoreParseError> {
-    let raw = bytes.get(offset..offset + length).ok_or_else(|| {
-        StoreParseError::UnexpectedEof(format!("missing ascii string at {}", offset))
-    })?;
-    Ok(String::from_utf8_lossy(raw).to_string())
-}
-
-fn parse_u16(bytes: &[u8], offset: usize) -> Result<u16, StoreParseError> {
-    let raw = bytes.get(offset..offset + 2).ok_or_else(|| {
-        StoreParseError::UnexpectedEof(format!("unable to read u16 at {}", offset))
-    })?;
-    Ok(u16::from_le_bytes([raw[0], raw[1]]))
-}
-
-fn parse_u32(bytes: &[u8], offset: usize) -> Result<u32, StoreParseError> {
-    let raw = bytes.get(offset..offset + 4).ok_or_else(|| {
-        StoreParseError::UnexpectedEof(format!("unable to read u32 at {}", offset))
-    })?;
-    Ok(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
 }
 
 fn decode_store_type(value: u32) -> Option<&'static str> {
@@ -512,16 +450,10 @@ fn decode_item_category(value: u32) -> Option<&'static str> {
     }
 }
 
-fn decode_bits(value: u32, mapping: &[(u32, &str)]) -> Vec<String> {
-    mapping
-        .iter()
-        .filter_map(|(bit, label)| (value & bit != 0).then_some((*label).to_string()))
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ie_core::StrRef;
 
     struct NullResolver;
 

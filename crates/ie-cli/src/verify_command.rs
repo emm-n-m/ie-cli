@@ -17,11 +17,7 @@ pub(crate) fn verify_installation(
     let installation = GameInstallation::discover(game)?;
     let locator = ResourceLocator::new(installation)?;
     let reader = ResourceReader;
-    let link_resolver = CliResourceLinkResolver {
-        locator: &locator,
-        tlk_resolver: None,
-        source: ResourceSource::Auto,
-    };
+    let link_resolver = CliResourceLinkResolver::new(&locator, None, ResourceSource::Auto);
 
     let registry_entries =
         parse_are_resources(&locator, &reader, ResourceSource::Auto, &link_resolver)?;

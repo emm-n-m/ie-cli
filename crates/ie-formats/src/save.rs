@@ -1,4 +1,7 @@
-use crate::common::signature_mismatch;
+use crate::common::{
+    BinaryError, parse_char_array as parse_ascii_string, parse_f64, parse_i16, parse_i32,
+    parse_nul_terminated_string, parse_resref_option, parse_u16, parse_u32, signature_mismatch,
+};
 use crate::cre::{
     CreatureItemWriteError, NewItem, SlotChoice, add_item_to_cre_with_inventory_slots,
     validate_added_item,
@@ -167,6 +170,12 @@ pub enum SaveWriteError {
     Format(String),
 }
 
+impl From<BinaryError> for SaveWriteError {
+    fn from(err: BinaryError) -> Self {
+        Self::Parse(err.into())
+    }
+}
+
 impl From<crate::FormatError> for SaveWriteError {
     fn from(err: crate::FormatError) -> Self {
         Self::Format(err.to_string())
@@ -191,6 +200,15 @@ pub enum SaveParseError {
     Decompression { filename: String, message: String },
 }
 
+impl From<BinaryError> for SaveParseError {
+    fn from(err: BinaryError) -> Self {
+        match err {
+            BinaryError::UnexpectedEof(message) => Self::UnexpectedEof(message),
+            BinaryError::InvalidField(message) => Self::InvalidField(message),
+        }
+    }
+}
+
 impl From<SaveParseError> for crate::FormatError {
     fn from(err: SaveParseError) -> Self {
         crate::FormatError::Parse(err.to_string())
@@ -202,12 +220,19 @@ pub fn parse_gam(
     resource_name: &str,
     strrefs: Option<&dyn StrRefResolver>,
 ) -> Result<GameStateJson, crate::FormatError> {
+    parse_gam_inner(bytes, resource_name, strrefs).map_err(Into::into)
+}
+
+fn parse_gam_inner(
+    bytes: &[u8],
+    resource_name: &str,
+    strrefs: Option<&dyn StrRefResolver>,
+) -> Result<GameStateJson, SaveParseError> {
     if bytes.len() < GAM_V2_HEADER_SIZE {
         return Err(SaveParseError::UnexpectedEof(format!(
             "GAM resource must contain at least {} bytes",
             GAM_V2_HEADER_SIZE
-        ))
-        .into());
+        )));
     }
 
     if &bytes[0..4] != b"GAME" {
@@ -215,15 +240,14 @@ pub fn parse_gam(
             "GAME",
             b"GAME",
             &bytes[0..4],
-        ))
-        .into());
+        )));
     }
 
     let version = parse_ascii_string(bytes, 4, 4)?;
     if !matches!(version.as_str(), "V2.0" | "V2.1" | "V2.2") {
-        return Err(
-            SaveParseError::InvalidHeader(format!("unsupported GAM version {version}")).into(),
-        );
+        return Err(SaveParseError::InvalidHeader(format!(
+            "unsupported GAM version {version}"
+        )));
     }
 
     let party_members_offset = parse_u32(bytes, 0x20)?;
@@ -273,11 +297,14 @@ pub fn parse_gam(
 }
 
 pub fn parse_sav(bytes: &[u8], resource_name: &str) -> Result<SaveArchiveJson, crate::FormatError> {
+    parse_sav_inner(bytes, resource_name).map_err(Into::into)
+}
+
+fn parse_sav_inner(bytes: &[u8], resource_name: &str) -> Result<SaveArchiveJson, SaveParseError> {
     if bytes.len() < SAV_HEADER_SIZE {
         return Err(SaveParseError::UnexpectedEof(
             "SAV resource must contain at least 8 bytes".to_string(),
-        )
-        .into());
+        ));
     }
 
     if &bytes[0..4] != b"SAV " {
@@ -285,15 +312,14 @@ pub fn parse_sav(bytes: &[u8], resource_name: &str) -> Result<SaveArchiveJson, c
             "SAV",
             b"SAV ",
             &bytes[0..4],
-        ))
-        .into());
+        )));
     }
 
     let version = parse_ascii_string(bytes, 4, 4)?;
     if version != "V1.0" {
-        return Err(
-            SaveParseError::InvalidHeader(format!("unsupported SAV version {version}")).into(),
-        );
+        return Err(SaveParseError::InvalidHeader(format!(
+            "unsupported SAV version {version}"
+        )));
     }
 
     let mut offset = SAV_HEADER_SIZE;
@@ -306,8 +332,7 @@ pub fn parse_sav(bytes: &[u8], resource_name: &str) -> Result<SaveArchiveJson, c
         if filename_len == 0 {
             return Err(SaveParseError::InvalidField(
                 "SAV entry has zero-length filename".to_string(),
-            )
-            .into());
+            ));
         }
         let filename_end = checked_end(offset, filename_len, bytes.len(), "SAV filename")?;
         let filename_bytes = &bytes[offset..filename_end];
@@ -330,8 +355,7 @@ pub fn parse_sav(bytes: &[u8], resource_name: &str) -> Result<SaveArchiveJson, c
             return Err(SaveParseError::InvalidField(format!(
                 "SAV entry {filename} inflated to {} bytes, expected {uncompressed_size}",
                 inflated.len()
-            ))
-            .into());
+            )));
         }
         offset = compressed_end;
 
@@ -757,70 +781,6 @@ fn decode_variable_type_flags(value: u16) -> Vec<String> {
     .filter(|(bit, _)| value & bit != 0)
     .map(|(_, label)| label.to_string())
     .collect()
-}
-
-fn parse_ascii_string(bytes: &[u8], offset: usize, len: usize) -> Result<String, SaveParseError> {
-    let end = checked_end(offset, len, bytes.len(), "ASCII string")?;
-    Ok(parse_nul_terminated_string(&bytes[offset..end]))
-}
-
-fn parse_nul_terminated_string(bytes: &[u8]) -> String {
-    let end = bytes
-        .iter()
-        .position(|byte| *byte == 0)
-        .unwrap_or(bytes.len());
-    String::from_utf8_lossy(&bytes[..end]).trim().to_string()
-}
-
-fn parse_resref_option(
-    bytes: &[u8],
-    offset: usize,
-    len: usize,
-) -> Result<Option<ResRef>, SaveParseError> {
-    let value = parse_ascii_string(bytes, offset, len)?;
-    if value.is_empty() {
-        return Ok(None);
-    }
-    ResRef::new(value)
-        .map(Some)
-        .map_err(|err| SaveParseError::InvalidField(err.to_string()))
-}
-
-fn parse_u16(bytes: &[u8], offset: usize) -> Result<u16, SaveParseError> {
-    let end = checked_end(offset, 2, bytes.len(), "u16")?;
-    Ok(u16::from_le_bytes([bytes[offset], bytes[end - 1]]))
-}
-
-fn parse_i16(bytes: &[u8], offset: usize) -> Result<i16, SaveParseError> {
-    Ok(parse_u16(bytes, offset)? as i16)
-}
-
-fn parse_u32(bytes: &[u8], offset: usize) -> Result<u32, SaveParseError> {
-    checked_end(offset, 4, bytes.len(), "u32")?;
-    Ok(u32::from_le_bytes([
-        bytes[offset],
-        bytes[offset + 1],
-        bytes[offset + 2],
-        bytes[offset + 3],
-    ]))
-}
-
-fn parse_i32(bytes: &[u8], offset: usize) -> Result<i32, SaveParseError> {
-    Ok(parse_u32(bytes, offset)? as i32)
-}
-
-fn parse_f64(bytes: &[u8], offset: usize) -> Result<f64, SaveParseError> {
-    checked_end(offset, 8, bytes.len(), "f64")?;
-    Ok(f64::from_le_bytes([
-        bytes[offset],
-        bytes[offset + 1],
-        bytes[offset + 2],
-        bytes[offset + 3],
-        bytes[offset + 4],
-        bytes[offset + 5],
-        bytes[offset + 6],
-        bytes[offset + 7],
-    ]))
 }
 
 fn write_u32(bytes: &mut [u8], offset: usize, value: u32) -> Result<(), SaveWriteError> {

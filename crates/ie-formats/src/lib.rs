@@ -20,8 +20,8 @@ pub use are::{AreaScalarPatch, patch_are_scalars};
 pub use chr::{CharacterHeaderJson, CharacterJson, CharacterParseError, patch_chr_scalars};
 pub use common::{RawDecoded, RawDecodedFlags};
 pub use cre::{
-    CreatureItemInsertResult, CreatureItemWriteError, CreatureScalarPatch, NewItem, SlotChoice,
-    add_item_to_cre, patch_cre_scalars,
+    CreatureHeaderNames, CreatureItemInsertResult, CreatureItemWriteError, CreatureScalarPatch,
+    NewItem, SlotChoice, add_item_to_cre, parse_cre_names, patch_cre_scalars,
 };
 pub use dlg::{
     DialogGraphOptions, DialogGraphStringMode, DialogJson, dialog_json_to_dot,

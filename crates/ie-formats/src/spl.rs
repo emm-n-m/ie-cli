@@ -1,7 +1,10 @@
-use crate::common::signature_mismatch;
+use crate::common::{
+    BinaryError, parse_ascii_string, parse_i16, parse_i32, parse_resref_option, parse_strref,
+    parse_u8, parse_u16, parse_u32, signature_mismatch,
+};
 use crate::effects::{decode_effect_opcode, decode_effect_target_type, decode_effect_timing};
 use crate::{RawDecoded, RawDecodedFlags};
-use ie_core::{GameVariant, ResRef, ResolvedStrRef, ResourceType, StrRef, StrRefResolver};
+use ie_core::{GameVariant, ResRef, ResolvedStrRef, ResourceType, StrRefResolver};
 use serde::Serialize;
 use thiserror::Error;
 
@@ -109,6 +112,15 @@ pub enum SpellParseError {
     InvalidField(String),
 }
 
+impl From<BinaryError> for SpellParseError {
+    fn from(err: BinaryError) -> Self {
+        match err {
+            BinaryError::UnexpectedEof(message) => Self::UnexpectedEof(message),
+            BinaryError::InvalidField(message) => Self::InvalidField(message),
+        }
+    }
+}
+
 impl From<SpellParseError> for crate::FormatError {
     fn from(err: SpellParseError) -> Self {
         crate::FormatError::Parse(err.to_string())
@@ -121,12 +133,20 @@ pub(crate) fn parse_spl_with_variant(
     resolver: Option<&dyn StrRefResolver>,
     game_variant: GameVariant,
 ) -> Result<SpellJson, crate::FormatError> {
+    parse_spl_inner(bytes, resource_name, resolver, game_variant).map_err(Into::into)
+}
+
+fn parse_spl_inner(
+    bytes: &[u8],
+    resource_name: &str,
+    resolver: Option<&dyn StrRefResolver>,
+    game_variant: GameVariant,
+) -> Result<SpellJson, SpellParseError> {
     if bytes.len() < SPL_HEADER_SIZE {
         return Err(SpellParseError::UnexpectedEof(format!(
             "SPL resource must contain at least {} bytes",
             SPL_HEADER_SIZE
-        ))
-        .into());
+        )));
     }
 
     if &bytes[0..4] != b"SPL " {
@@ -134,8 +154,7 @@ pub(crate) fn parse_spl_with_variant(
             "SPL",
             b"SPL ",
             &bytes[0..4],
-        ))
-        .into());
+        )));
     }
 
     let version = parse_ascii_string(bytes, 4, 4)?;
@@ -348,11 +367,15 @@ fn parse_feature_blocks(
     global_feature_block_count: u16,
     game_variant: GameVariant,
 ) -> Result<Vec<SpellFeatureBlockJson>, SpellParseError> {
-    let mut total_blocks = first_feature_block_index.saturating_add(global_feature_block_count);
+    let mut total_blocks = (first_feature_block_index as usize)
+        .checked_add(global_feature_block_count as usize)
+        .ok_or_else(|| SpellParseError::InvalidField("feature block count overflow".to_string()))?;
     for header in headers {
-        let header_end = header
-            .feature_block_index
-            .saturating_add(header.feature_block_count);
+        let header_end = (header.feature_block_index as usize)
+            .checked_add(header.feature_block_count as usize)
+            .ok_or_else(|| {
+                SpellParseError::InvalidField("feature block count overflow".to_string())
+            })?;
         if header_end > total_blocks {
             total_blocks = header_end;
         }
@@ -363,11 +386,14 @@ fn parse_feature_blocks(
     }
 
     let start = offset as usize;
-    let byte_end = start
-        .checked_add(total_blocks as usize * SPL_FEATURE_BLOCK_SIZE)
+    let total_bytes = total_blocks
+        .checked_mul(SPL_FEATURE_BLOCK_SIZE)
         .ok_or_else(|| {
-            SpellParseError::InvalidField("feature block offset and count overflow".to_string())
+            SpellParseError::InvalidField("feature block table size overflow".to_string())
         })?;
+    let byte_end = start.checked_add(total_bytes).ok_or_else(|| {
+        SpellParseError::InvalidField("feature block offset and count overflow".to_string())
+    })?;
 
     if byte_end > bytes.len() {
         return Err(SpellParseError::UnexpectedEof(format!(
@@ -377,8 +403,8 @@ fn parse_feature_blocks(
         )));
     }
 
-    let mut blocks = Vec::with_capacity(total_blocks as usize);
-    for index in 0..total_blocks as usize {
+    let mut blocks = Vec::with_capacity(total_blocks);
+    for index in 0..total_blocks {
         let position = start + index * SPL_FEATURE_BLOCK_SIZE;
         let block = parse_feature_block(bytes, position, game_variant)?;
         blocks.push(block);
@@ -442,91 +468,6 @@ fn parse_feature_block(
         saving_throw_bonus,
         special,
     })
-}
-
-fn parse_resref_option(
-    bytes: &[u8],
-    offset: usize,
-    length: usize,
-) -> Result<Option<ResRef>, SpellParseError> {
-    let raw = bytes
-        .get(offset..offset + length)
-        .ok_or_else(|| SpellParseError::UnexpectedEof(format!("missing resref at {}", offset)))?;
-
-    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-    let string = String::from_utf8_lossy(&raw[..end])
-        .trim()
-        .to_ascii_uppercase();
-    if string.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(ResRef::new(string).map_err(|err| {
-            SpellParseError::InvalidField(err.to_string())
-        })?))
-    }
-}
-
-fn parse_strref(
-    bytes: &[u8],
-    offset: usize,
-    resolver: Option<&dyn StrRefResolver>,
-) -> Result<ResolvedStrRef, SpellParseError> {
-    let raw = parse_u32(bytes, offset)?;
-    let text = if raw == u32::MAX {
-        None
-    } else {
-        resolver.and_then(|resolver| resolver.resolve_strref(StrRef(raw)))
-    };
-    Ok(ResolvedStrRef {
-        strref: StrRef(raw),
-        text,
-    })
-}
-
-fn parse_ascii_string(
-    bytes: &[u8],
-    offset: usize,
-    length: usize,
-) -> Result<String, SpellParseError> {
-    let raw = bytes.get(offset..offset + length).ok_or_else(|| {
-        SpellParseError::UnexpectedEof(format!("missing ascii string at {}", offset))
-    })?;
-    Ok(String::from_utf8_lossy(raw).to_string())
-}
-
-fn parse_u8(bytes: &[u8], offset: usize) -> Result<u8, SpellParseError> {
-    bytes
-        .get(offset)
-        .copied()
-        .ok_or_else(|| SpellParseError::UnexpectedEof(format!("unable to read u8 at {}", offset)))
-}
-
-fn parse_u16(bytes: &[u8], offset: usize) -> Result<u16, SpellParseError> {
-    let raw = bytes.get(offset..offset + 2).ok_or_else(|| {
-        SpellParseError::UnexpectedEof(format!("unable to read u16 at {}", offset))
-    })?;
-    Ok(u16::from_le_bytes([raw[0], raw[1]]))
-}
-
-fn parse_u32(bytes: &[u8], offset: usize) -> Result<u32, SpellParseError> {
-    let raw = bytes.get(offset..offset + 4).ok_or_else(|| {
-        SpellParseError::UnexpectedEof(format!("unable to read u32 at {}", offset))
-    })?;
-    Ok(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
-}
-
-fn parse_i16(bytes: &[u8], offset: usize) -> Result<i16, SpellParseError> {
-    let raw = bytes.get(offset..offset + 2).ok_or_else(|| {
-        SpellParseError::UnexpectedEof(format!("unable to read i16 at {}", offset))
-    })?;
-    Ok(i16::from_le_bytes([raw[0], raw[1]]))
-}
-
-fn parse_i32(bytes: &[u8], offset: usize) -> Result<i32, SpellParseError> {
-    let raw = bytes.get(offset..offset + 4).ok_or_else(|| {
-        SpellParseError::UnexpectedEof(format!("unable to read i32 at {}", offset))
-    })?;
-    Ok(i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
 }
 
 fn decode_spell_type(value: u16) -> Option<&'static str> {
@@ -651,6 +592,7 @@ fn decode_secondary_type(value: u8) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ie_core::StrRef;
 
     struct NullResolver;
     impl StrRefResolver for NullResolver {
@@ -683,9 +625,11 @@ mod tests {
         let error = parse_spl_with_variant(&bytes, "SHORT.SPL", None, GameVariant::Standard)
             .expect_err("truncated SPL extended-header table should fail");
 
-        assert!(error
-            .to_string()
-            .contains("extended header table exceeds SPL length"));
+        assert!(
+            error
+                .to_string()
+                .contains("extended header table exceeds SPL length")
+        );
     }
 
     #[test]
@@ -890,5 +834,19 @@ mod tests {
             decode_effect_opcode(318, GameVariant::Standard),
             Some("Protection from Resource")
         );
+    }
+
+    #[test]
+    fn parse_feature_blocks_does_not_saturate_u16_sum() {
+        let mut bytes = vec![0u8; SPL_HEADER_SIZE + SPL_FEATURE_BLOCK_SIZE];
+        bytes[0..4].copy_from_slice(b"SPL ");
+        bytes[4..8].copy_from_slice(b"V1  ");
+        bytes[0x6A..0x6E].copy_from_slice(&(SPL_HEADER_SIZE as u32).to_le_bytes());
+        bytes[0x6E..0x70].copy_from_slice(&u16::MAX.to_le_bytes());
+        bytes[0x70..0x72].copy_from_slice(&10u16.to_le_bytes());
+
+        let error = parse_spl_with_variant(&bytes, "SAT.SPL", None, GameVariant::Standard)
+            .expect_err("overflowing feature block range should fail");
+        assert!(error.to_string().contains("exceeds SPL length"));
     }
 }

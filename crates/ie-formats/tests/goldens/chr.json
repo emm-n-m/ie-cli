@@ -16,10 +16,7 @@
         "slashing_modifier": 0
       },
       "attacks_per_round": 0,
-      "attribute_flags": {
-        "decoded": [],
-        "raw": 0
-      },
+      "attribute_flags": null,
       "base_attributes": {
         "charisma": 0,
         "constitution": 0,
@@ -53,21 +50,26 @@
         "skin": 0
       },
       "current_hit_points": 0,
+      "current_mage_xp": null,
+      "current_thief_xp": null,
       "death_variable": "",
       "dialog": null,
+      "dialogue_activation_range": null,
       "effect_structure_version": {
         "decoded": "EFF V1",
         "raw": 0
       },
       "effects_count": 0,
       "effects_offset": 0,
+      "faction": null,
       "fatigue": 0,
-      "field_of_vision": 0,
+      "field_of_vision": null,
       "flags": {
         "decoded": [],
         "raw": 0
       },
       "gold_carried": 0,
+      "good_increment": null,
       "hide_in_shadows": 15,
       "intoxication": 0,
       "item_slots_offset": 0,
@@ -85,7 +87,9 @@
       },
       "known_spells_count": 0,
       "known_spells_offset": 0,
+      "lady_increment": null,
       "large_portrait": "LARGE",
+      "law_increment": null,
       "long_name": {
         "strref": 1,
         "text": "<string 1>"
@@ -156,10 +160,8 @@
         "override_script": "OVERRIDE",
         "race_script": null
       },
-      "shield_flags": {
-        "decoded": [],
-        "raw": 0
-      },
+      "selection_circle_size": null,
+      "shield_flags": null,
       "short_name": {
         "strref": 2,
         "text": "<string 2>"
@@ -567,12 +569,14 @@
           "text": "<string 0>"
         }
       ],
+      "species": null,
       "spell_memorization_count": 0,
       "spell_memorization_offset": 0,
       "status_flags": {
         "decoded": [],
         "raw": 0
       },
+      "team": null,
       "thac0": 0,
       "thief_skills": {
         "detect_illusion": 0,
@@ -586,6 +590,7 @@
       "tracking_skill": 0,
       "tracking_target": "GORION",
       "turn_undead_level": 0,
+      "unused_0x9a": null,
       "xp_for_kill": 0
     },
     "item_slots": [],

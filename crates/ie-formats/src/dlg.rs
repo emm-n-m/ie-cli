@@ -1,6 +1,9 @@
 use crate::RawDecodedFlags;
-use crate::common::signature_mismatch;
-use ie_core::{ResRef, ResolvedStrRef, ResourceType, StrRef, StrRefResolver};
+use crate::common::{
+    BinaryError, decode_bits, parse_ascii_string, parse_resref_option, parse_strref, parse_table,
+    parse_u32, resolve_strref_value, signature_mismatch,
+};
+use ie_core::{ResRef, ResolvedStrRef, ResourceType, StrRefResolver};
 use serde::Serialize;
 use thiserror::Error;
 
@@ -104,6 +107,15 @@ pub enum DialogParseError {
     UnexpectedEof(String),
     #[error("invalid DLG field: {0}")]
     InvalidField(String),
+}
+
+impl From<BinaryError> for DialogParseError {
+    fn from(err: BinaryError) -> Self {
+        match err {
+            BinaryError::UnexpectedEof(message) => Self::UnexpectedEof(message),
+            BinaryError::InvalidField(message) => Self::InvalidField(message),
+        }
+    }
 }
 
 impl From<DialogParseError> for crate::FormatError {
@@ -654,12 +666,19 @@ pub fn parse_dlg(
     resource_name: &str,
     resolver: Option<&dyn StrRefResolver>,
 ) -> Result<DialogJson, crate::FormatError> {
+    parse_dlg_inner(bytes, resource_name, resolver).map_err(Into::into)
+}
+
+fn parse_dlg_inner(
+    bytes: &[u8],
+    resource_name: &str,
+    resolver: Option<&dyn StrRefResolver>,
+) -> Result<DialogJson, DialogParseError> {
     if bytes.len() < DLG_HEADER_WITHOUT_FLAGS {
         return Err(DialogParseError::UnexpectedEof(format!(
             "DLG resource must contain at least {} bytes",
             DLG_HEADER_WITHOUT_FLAGS
-        ))
-        .into());
+        )));
     }
 
     if &bytes[0..4] != b"DLG " {
@@ -667,8 +686,7 @@ pub fn parse_dlg(
             "DLG",
             b"DLG ",
             &bytes[0..4],
-        ))
-        .into());
+        )));
     }
 
     let version = parse_ascii_string(bytes, 4, 4)?;
@@ -784,7 +802,9 @@ fn parse_states(
         offset,
         count,
         DLG_STATE_SIZE,
+        "DLG",
         |bytes, position, index| {
+            let index = index as u32;
             let response_text = parse_strref(bytes, position, resolver)?;
             let first_transition_index = parse_u32(bytes, position + 0x04)?;
             let num_transitions = parse_u32(bytes, position + 0x08)?;
@@ -855,7 +875,9 @@ fn parse_transitions(
         offset,
         count,
         DLG_TRANSITION_SIZE,
+        "DLG",
         |bytes, position, index| {
+            let index = index as u32;
             let flags_raw = parse_u32(bytes, position)?;
             let player_text_raw = parse_u32(bytes, position + 0x04)?;
             let journal_text_raw = parse_u32(bytes, position + 0x08)?;
@@ -933,6 +955,7 @@ fn parse_script_table(
         offset,
         count,
         DLG_SCRIPT_ENTRY_SIZE,
+        "DLG",
         |bytes, position, _| {
             let script_offset = parse_u32(bytes, position)?;
             let script_length = parse_u32(bytes, position + 0x04)?;
@@ -974,45 +997,6 @@ fn read_script_text(
     Ok(String::from_utf8_lossy(&bytes[start..end]).to_string())
 }
 
-fn parse_table<T, F>(
-    bytes: &[u8],
-    offset: u32,
-    count: u32,
-    record_size: usize,
-    mut parser: F,
-) -> Result<Vec<T>, DialogParseError>
-where
-    F: FnMut(&[u8], usize, u32) -> Result<T, DialogParseError>,
-{
-    if count == 0 {
-        return Ok(Vec::new());
-    }
-
-    let start = offset as usize;
-    let total_size = (count as usize).checked_mul(record_size).ok_or_else(|| {
-        DialogParseError::InvalidField("table count and record size overflow".to_string())
-    })?;
-    let end = start.checked_add(total_size).ok_or_else(|| {
-        DialogParseError::InvalidField("table offset and size overflow".to_string())
-    })?;
-    if end > bytes.len() {
-        return Err(DialogParseError::UnexpectedEof(format!(
-            "table at {} with {} records of {} bytes exceeds DLG length {}",
-            offset,
-            count,
-            record_size,
-            bytes.len()
-        )));
-    }
-
-    let mut rows = Vec::with_capacity(count as usize);
-    for index in 0..count as usize {
-        let position = start + index * record_size;
-        rows.push(parser(bytes, position, index as u32)?);
-    }
-    Ok(rows)
-}
-
 fn optional_index(value: u32) -> Option<u32> {
     if value == u32::MAX { None } else { Some(value) }
 }
@@ -1021,66 +1005,6 @@ fn script_text_at(index: Option<u32>, scripts: &[DialogScriptJson]) -> Option<St
     index
         .and_then(|idx| scripts.get(idx as usize))
         .map(|script| script.text.clone())
-}
-
-fn parse_resref_option(
-    bytes: &[u8],
-    offset: usize,
-    length: usize,
-) -> Result<Option<ResRef>, DialogParseError> {
-    let raw = bytes
-        .get(offset..offset + length)
-        .ok_or_else(|| DialogParseError::UnexpectedEof(format!("missing resref at {}", offset)))?;
-    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-    let string = String::from_utf8_lossy(&raw[..end])
-        .trim()
-        .to_ascii_uppercase();
-    if string.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(ResRef::new(string).map_err(|err| {
-            DialogParseError::InvalidField(err.to_string())
-        })?))
-    }
-}
-
-fn parse_strref(
-    bytes: &[u8],
-    offset: usize,
-    resolver: Option<&dyn StrRefResolver>,
-) -> Result<ResolvedStrRef, DialogParseError> {
-    let raw = parse_u32(bytes, offset)?;
-    Ok(resolve_strref_value(raw, resolver))
-}
-
-fn resolve_strref_value(raw: u32, resolver: Option<&dyn StrRefResolver>) -> ResolvedStrRef {
-    let text = if raw == u32::MAX {
-        None
-    } else {
-        resolver.and_then(|resolver| resolver.resolve_strref(StrRef(raw)))
-    };
-    ResolvedStrRef {
-        strref: StrRef(raw),
-        text,
-    }
-}
-
-fn parse_ascii_string(
-    bytes: &[u8],
-    offset: usize,
-    length: usize,
-) -> Result<String, DialogParseError> {
-    let raw = bytes.get(offset..offset + length).ok_or_else(|| {
-        DialogParseError::UnexpectedEof(format!("missing ascii string at {}", offset))
-    })?;
-    Ok(String::from_utf8_lossy(raw).to_string())
-}
-
-fn parse_u32(bytes: &[u8], offset: usize) -> Result<u32, DialogParseError> {
-    let raw = bytes.get(offset..offset + 4).ok_or_else(|| {
-        DialogParseError::UnexpectedEof(format!("unable to read u32 at {}", offset))
-    })?;
-    Ok(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
 }
 
 fn decode_dialog_flags(value: u32) -> Vec<String> {
@@ -1113,16 +1037,10 @@ fn decode_transition_flags(value: u32) -> Vec<String> {
     )
 }
 
-fn decode_bits(value: u32, mapping: &[(u32, &str)]) -> Vec<String> {
-    mapping
-        .iter()
-        .filter_map(|(bit, label)| (value & bit != 0).then_some((*label).to_string()))
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ie_core::StrRef;
 
     struct NullResolver;
 
