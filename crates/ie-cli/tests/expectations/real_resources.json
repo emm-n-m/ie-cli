@@ -191,5 +191,34 @@
         ]
       }
     ]
+  },
+  {
+    "name": "Stock Steam PSTEE factual checks",
+    "environment": ["IE_PSTEE_PATH", "IE_PSTEE_GAME_PATH"],
+    "cases": [
+      {
+        "resource": "MORTE.CRE",
+        "provenance": "IESDP CRE V1.0 PSTEE-only header block (0x84..0xA4) checked against stock Steam PSTEE bytes; species 45 = MORTE in PSTEE RACE.IDS; see docs/decisions/2026-11-30-cre-tracking-target-pst-split.md",
+        "assertions": [
+          { "pointer": "/version", "equals": "V1.0" },
+          { "pointer": "/header/long_name/strref", "equals": 274 },
+          { "pointer": "/header/tracking_target", "equals": null },
+          { "pointer": "/header/current_thief_xp", "equals": 0 },
+          { "pointer": "/header/current_mage_xp", "equals": 0 },
+          { "pointer": "/header/good_increment", "equals": -1 },
+          { "pointer": "/header/law_increment", "equals": -1 },
+          { "pointer": "/header/lady_increment", "equals": 1 },
+          { "pointer": "/header/faction", "equals": 0 },
+          { "pointer": "/header/team", "equals": 0 },
+          { "pointer": "/header/species", "equals": 45 },
+          { "pointer": "/header/dialogue_activation_range", "equals": 3 },
+          { "pointer": "/header/selection_circle_size", "equals": 3 },
+          { "pointer": "/header/shield_flags/raw", "equals": 0 },
+          { "pointer": "/header/field_of_vision", "equals": 8 },
+          { "pointer": "/header/attribute_flags/raw", "equals": 15376 },
+          { "pointer": "/header/unused_0x9a", "length": 10 }
+        ]
+      }
+    ]
   }
 ]

@@ -73,9 +73,9 @@ pub struct CreatureHeaderJson {
     pub tracking_target: Option<String>,
     pub current_thief_xp: Option<u32>,
     pub current_mage_xp: Option<u32>,
-    pub good_increment: Option<u8>,
-    pub law_increment: Option<u8>,
-    pub lady_increment: Option<u8>,
+    pub good_increment: Option<i8>,
+    pub law_increment: Option<i8>,
+    pub lady_increment: Option<i8>,
     pub faction: Option<u8>,
     pub team: Option<u8>,
     pub species: Option<u8>,
@@ -1442,9 +1442,9 @@ struct CreatureVariantBlock {
     tracking_target: Option<String>,
     current_thief_xp: Option<u32>,
     current_mage_xp: Option<u32>,
-    good_increment: Option<u8>,
-    law_increment: Option<u8>,
-    lady_increment: Option<u8>,
+    good_increment: Option<i8>,
+    law_increment: Option<i8>,
+    lady_increment: Option<i8>,
     faction: Option<u8>,
     team: Option<u8>,
     species: Option<u8>,
@@ -1472,9 +1472,9 @@ fn parse_variant_block(
                 tracking_target: None,
                 current_thief_xp: Some(parse_u32(bytes, 0x84)?),
                 current_mage_xp: Some(parse_u32(bytes, 0x88)?),
-                good_increment: Some(parse_u8(bytes, 0x8C)?),
-                law_increment: Some(parse_u8(bytes, 0x8D)?),
-                lady_increment: Some(parse_u8(bytes, 0x8E)?),
+                good_increment: Some(parse_i8(bytes, 0x8C)?),
+                law_increment: Some(parse_i8(bytes, 0x8D)?),
+                lady_increment: Some(parse_i8(bytes, 0x8E)?),
                 faction: Some(parse_u8(bytes, 0x8F)?),
                 team: Some(parse_u8(bytes, 0x90)?),
                 species: Some(parse_u8(bytes, 0x91)?),
@@ -1876,8 +1876,9 @@ mod tests {
         bytes[4..8].copy_from_slice(b"V1.0");
         bytes[0x84..0x88].copy_from_slice(&1_500u32.to_le_bytes());
         bytes[0x88..0x8C].copy_from_slice(&2_750u32.to_le_bytes());
-        bytes[0x8C] = 1; // GOOD increment
-        bytes[0x8D] = 2; // LAW increment
+        // Signed: stock PSTEE MORTE.CRE stores GOOD and LAW as 0xFF (-1).
+        bytes[0x8C] = 0xFF; // GOOD increment
+        bytes[0x8D] = 0xFE; // LAW increment
         bytes[0x8E] = 3; // LADY increment
         bytes[0x8F] = 4; // faction
         bytes[0x90] = 5; // team
@@ -1896,8 +1897,8 @@ mod tests {
         assert_eq!(header.tracking_target, None);
         assert_eq!(header.current_thief_xp, Some(1_500));
         assert_eq!(header.current_mage_xp, Some(2_750));
-        assert_eq!(header.good_increment, Some(1));
-        assert_eq!(header.law_increment, Some(2));
+        assert_eq!(header.good_increment, Some(-1));
+        assert_eq!(header.law_increment, Some(-2));
         assert_eq!(header.lady_increment, Some(3));
         assert_eq!(header.faction, Some(4));
         assert_eq!(header.team, Some(5));

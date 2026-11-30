@@ -30,8 +30,14 @@ BG2 and BGEE", and `0x84..0x9A` under "apply only to PSTEE". IWD(EE) follows the
 reading here.
 
 `faction`, `team`, and `species` are left as raw IDS values (FACTION.IDS, TEAM.IDS,
-RACE.IDS). Decoding them through the IDS resolver can come later. The increments
-are exported unsigned, as IESDP gives them as plain bytes.
+RACE.IDS). Decoding them through the IDS resolver can come later.
+
+The GOOD/LAW/LADY increments are exported as **signed** bytes (`i8`). IESDP only
+says "byte", but stock PSTEE `MORTE.CRE` stores `good_increment = 0xFF` and
+`law_increment = 0xFF` alongside `lady_increment = 0x01`, with the increment-GOOD,
+LAW, LADY and MURDER bits set in `attribute_flags`. Read as signed, killing Morte
+lowers GOOD and LAW by 1, which is the plausible meaning. Read unsigned, it would
+add 255. The file wins over the unspecified signedness.
 
 ## Interface impact
 
@@ -43,5 +49,10 @@ This is an intentional pre-release correction:
 
 The synthetic `cre.json` and `chr.json` goldens were regenerated. The per-variant
 `*.cre.shape` goldens were edited by hand without a real-install run. Confirm them
-with `UPDATE_SHAPE_GOLDENS=1` against BG2EE, IWDEE, and PSTEE, and check a known
-PSTEE creature (e.g. `MORTE.CRE`) for plausible XP and faction values.
+with `UPDATE_SHAPE_GOLDENS=1` against BG2EE, IWDEE, and PSTEE.
+
+A stock PSTEE `MORTE.CRE` check confirmed the layout: thief and mage XP 0,
+dialogue range 3, selection circle 3, field of vision 8, and an all-zero
+`unused_0x9a`. Its `species` is 45, which PSTEE's RACE.IDS maps to `MORTE`. That
+pins the byte alignment of the `0x8C..0x93` run, since a one-byte shift would have
+landed on a different field.
